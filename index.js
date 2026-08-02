@@ -317,10 +317,14 @@ async function gatherMonthlyData(userId, month, year) {
 
   // Parallel queries
   const [sessionsRes, booksFinishedRes, booksInProgressRes, badgesRes, prevMonthRes] = await Promise.all([
-    // Completed sessions this month
+    // Completed sessions this month.
+    // PAS d'embed books(...) ici : reading_sessions.book_id est TEXT sans FK
+    // vers books.id (BIGINT), PostgREST renvoie donc PGRST200 — l'erreur était
+    // avalée par `|| []` et la vidéo se rendait avec 0 min / 0 session.
+    // Les infos livres sont résolues par une requête séparée plus bas.
     supabase
       .from('reading_sessions')
-      .select('start_time, end_time, book_id, books(title, author, cover_url)')
+      .select('start_time, end_time, book_id')
       .eq('user_id', userId)
       .not('end_time', 'is', null)
       .gte('start_time', start)
@@ -355,6 +359,15 @@ async function gatherMonthlyData(userId, month, year) {
     getPreviousMonthMinutes(userId, month, year),
   ]);
 
+  // Une erreur sur la requête sessions doit FAIRE ÉCHOUER le rendu (status
+  // 'error' en base) plutôt que produire une vidéo à zéro qui semble valide.
+  if (sessionsRes.error) {
+    throw new Error(`gatherMonthlyData sessions query failed: ${sessionsRes.error.message}`);
+  }
+  if (booksFinishedRes.error) console.error('gatherMonthlyData booksFinished error:', booksFinishedRes.error);
+  if (booksInProgressRes.error) console.error('gatherMonthlyData booksInProgress error:', booksInProgressRes.error);
+  if (badgesRes.error) console.error('gatherMonthlyData badges error:', badgesRes.error);
+
   const sessions = sessionsRes.data || [];
   const booksFinished = (booksFinishedRes.data || []).length;
   const booksInProgress = (booksInProgressRes.data || []).length;
@@ -363,6 +376,22 @@ async function gatherMonthlyData(userId, month, year) {
     name: b.badges?.name || '',
   }));
   const prevMonthMinutes = prevMonthRes;
+
+  // Infos livres — requête séparée (voir note ci-dessus sur l'absence de FK).
+  const bookIdInts = [...new Set(
+    sessions.map((s) => parseInt(s.book_id, 10)).filter(Number.isFinite),
+  )];
+  const bookInfoById = {};
+  if (bookIdInts.length > 0) {
+    const { data: books, error: booksErr } = await supabase
+      .from('books')
+      .select('id, title, author, cover_url')
+      .in('id', bookIdInts);
+    if (booksErr) console.error('gatherMonthlyData books query error:', booksErr);
+    for (const b of books || []) {
+      bookInfoById[String(b.id)] = { title: b.title, author: b.author, cover_url: b.cover_url };
+    }
+  }
 
   // Aggregate session stats
   const daysInMonth = new Date(year, month, 0).getDate();
@@ -390,7 +419,7 @@ async function gatherMonthlyData(userId, month, year) {
 
     const bookId = s.book_id;
     bookMinutes[bookId] = (bookMinutes[bookId] || 0) + dur;
-    if (s.books && !bookInfos[bookId]) bookInfos[bookId] = s.books;
+    if (!bookInfos[bookId] && bookInfoById[bookId]) bookInfos[bookId] = bookInfoById[bookId];
   }
 
   // Best day of week
@@ -509,11 +538,10 @@ async function getFlowData(userId, start, end, daysInMonth) {
 async function gatherBookData(userId, bookId) {
   const [bookRes, sessionsRes] = await Promise.all([
     supabase
-      .from('user_books')
-      .select('book_id, books(title, author, cover_url, total_pages), created_at, updated_at')
-      .eq('user_id', userId)
-      .eq('book_id', bookId)
-      .single(),
+      .from('books')
+      .select('title, author, cover_url, page_count')
+      .eq('id', bookId)
+      .maybeSingle(),
     supabase
       .from('reading_sessions')
       .select('start_time, end_time, start_page, end_page')
@@ -522,6 +550,14 @@ async function gatherBookData(userId, bookId) {
       .not('end_time', 'is', null)
       .order('start_time'),
   ]);
+
+  if (bookRes.error) {
+    console.error('gatherBookData books query error:', bookRes.error);
+  }
+  if (sessionsRes.error) {
+    console.error('gatherBookData sessions query error:', sessionsRes.error);
+  }
+  console.log(`gatherBookData user=${userId} book=${bookId} bookFound=${!!bookRes.data} sessions=${(sessionsRes.data || []).length}`);
 
   const book = bookRes.data;
   const sessions = sessionsRes.data || [];
@@ -547,11 +583,11 @@ async function gatherBookData(userId, bookId) {
   };
 
   return {
-    title: book?.books?.title || 'Livre inconnu',
-    author: book?.books?.author || '',
-    coverUrl: book?.books?.cover_url || '',
+    title: book?.title || 'Livre inconnu',
+    author: book?.author || '',
+    coverUrl: book?.cover_url || '',
     pagesRead,
-    totalPages: book?.books?.total_pages || pagesRead,
+    totalPages: book?.page_count || pagesRead,
     readingTime: formatTime(totalMinutes),
     sessions: sessions.length,
     startDate: sessions.length > 0 ? formatDate(sessions[0].start_time) : '',
