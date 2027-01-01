@@ -347,13 +347,13 @@ async function gatherMonthlyData(userId, month, year) {
       .eq('user_id', userId)
       .eq('status', 'reading'),
 
-    // Badges earned this month
+    // Badges earned this month (colonne = unlocked_at ; earned_at n'existe pas)
     supabase
       .from('user_badges')
       .select('badge_id, badges(name, icon)')
       .eq('user_id', userId)
-      .gte('earned_at', start)
-      .lt('earned_at', end),
+      .gte('unlocked_at', start)
+      .lt('unlocked_at', end),
 
     // Previous month total minutes
     getPreviousMonthMinutes(userId, month, year),
